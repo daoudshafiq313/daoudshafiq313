@@ -1,26 +1,29 @@
 """
 strategy.py — Sampling strategy and budget management for Astar Island / NM i AI.
 
-v3 strategy — maximise observations on HIGH-ENTROPY cells:
+Budget: 50 queries, recommended to spend 40 and keep 10 in reserve.
 
-Problem with v2: spending 18/50 queries on full-map coverage including static cells
-(Ocean, Mountain, stable Forest) that never change and don't need observations.
+Allocation (from CLAUDE.md + confirmed benchmarks):
+    Phase 1: Full map coverage seed 0  →  9 queries  (baseline, every cell seen once)
+    Phase 2: Full map coverage seed 1  →  9 queries  (cross-seed validation)
+    Phase 3: Settlement focus seed 2   →  3 queries
+    Phase 4: Settlement focus seed 3   →  3 queries
+    Phase 5: Settlement focus seed 4   →  3 queries
+    Phase 6: Dynamic re-observation    → 10 queries  (repeat dynamic cells for variance)
+    Reserve                            → 10 queries  (kept back, not planned)
+    ──────────────────────────────────────────────────────────────
+    Total planned                      → 37 queries
 
-Key insight:
-  * Static cells (ocean, mountain)   → domain prior is essentially perfect, 0 queries needed
-  * Stable cells (forest, plains)    → 1 observation confirms the prior
-  * Dynamic cells (settlement/port/ruin + border zones) → NEED many observations to
-    estimate the true stochastic distribution P(final | initial, hidden_params)
+Why reserve 10 queries?
+    - CLAUDE.md recommends keeping 3+ reserve; we keep 10 to be safe and allow
+      manual refinement if the first submission is low.
+    - Phase 6 dynamic re-observation gives 2nd+ samples on Settlement/Port/Ruin cells,
+      reducing variance in empirical estimates (key for score improvement).
 
-New allocation (40×40 map, 50 queries):
-    Phase 1: One full map sweep on seed 0            →  9 queries  (baseline obs)
-    Phase 2: Dynamic-focus sweep, rotating seeds     → 41 queries  (4-6 obs/dyn cell)
-    ─────────────────────────────────────────────────────────────────────────────
-    Total                                            → 50 queries
-
-Phase 2 rotates across seeds 0-4 so each seed gets ~8 extra queries. Combined with
-cross-seed pooling (all seeds share hidden params), each dynamic cell accumulates
-~15-20 observations across all seeds → empirical accuracy ≈ ±7%.
+Key insight on dynamic re-observation:
+    With prior_strength=10, you need ~10 pooled observations before empirical
+    data dominates the Bayesian posterior. Phase 6 targets these cells specifically
+    to get 3-5 total observations = meaningful empirical weight (~25-35%).
 """
 
 from __future__ import annotations
@@ -66,20 +69,47 @@ def full_coverage_tiles(
     return [(x, y) for y in ys for x in xs]
 
 
+def settlement_tiles(
+    settlements: list,
+    map_w: int,
+    map_h: int,
+    vp_w: int = 15,
+    vp_h: int = 15,
+    max_tiles: int = 3,
+) -> list[tuple[int, int]]:
+    """
+    Viewports centred on alive settlements (clamped, deduplicated).
+    Returns at most max_tiles tiles.
+    """
+    seen: set[tuple[int, int]] = set()
+    tiles: list[tuple[int, int]] = []
+    for s in settlements:
+        if not s.get("alive", True):
+            continue
+        vx = max(0, min(map_w - vp_w, s["x"] - vp_w // 2))
+        vy = max(0, min(map_h - vp_h, s["y"] - vp_h // 2))
+        if (vx, vy) not in seen:
+            seen.add((vx, vy))
+            tiles.append((vx, vy))
+        if len(tiles) >= max_tiles:
+            break
+    return tiles
+
+
 def dynamic_focus_tiles(
     initial_grid: np.ndarray,   # (H, W) int terrain codes
     map_w: int,
     map_h: int,
-    n_tiles: int = 15,
+    n_tiles: int = 10,
     vp_w: int = 15,
     vp_h: int = 15,
-    step: int = 3,
+    step: int = 5,
 ) -> list[tuple[int, int]]:
     """
-    Rank all possible viewport positions by dynamic-cell density.
-    Returns top-n tiles, sorted by count of Settlement/Port/Ruin cells (codes 1/2/3).
+    Rank viewport positions by density of dynamic terrain (codes 1/2/3 — Settlement/Port/Ruin).
+    These cells have the highest entropy → highest scoring weight → most valuable to observe.
 
-    step=3 gives fine-grained search over tile positions.
+    step=5 gives a coarse but fast scan over tile positions.
     """
     dynamic_mask = np.isin(initial_grid, [1, 2, 3]).astype(np.float32)
 
@@ -91,7 +121,6 @@ def dynamic_focus_tiles(
 
     scored.sort(key=lambda t: -t[0])
 
-    # Return unique top-n tiles
     seen: set[tuple[int, int]] = set()
     result: list[tuple[int, int]] = []
     for _, tile in scored:
@@ -103,27 +132,6 @@ def dynamic_focus_tiles(
     return result
 
 
-def settlement_tiles(
-    settlements: list,
-    map_w: int,
-    map_h: int,
-    vp_w: int = 15,
-    vp_h: int = 15,
-) -> list[tuple[int, int]]:
-    """Viewports centred on each alive settlement (clamped, deduplicated)."""
-    seen: set[tuple[int, int]] = set()
-    tiles: list[tuple[int, int]] = []
-    for s in settlements:
-        if not s.get("alive", True):
-            continue
-        vx = max(0, min(map_w - vp_w, s["x"] - vp_w // 2))
-        vy = max(0, min(map_h - vp_h, s["y"] - vp_h // 2))
-        if (vx, vy) not in seen:
-            seen.add((vx, vy))
-            tiles.append((vx, vy))
-    return tiles
-
-
 def high_uncertainty_tiles(
     obs_counts: np.ndarray,  # (N_SEEDS, H, W, N_CLASS)
     map_w: int,
@@ -132,8 +140,8 @@ def high_uncertainty_tiles(
     vp_w: int = 15,
     vp_h: int = 15,
 ) -> list[tuple[int, int]]:
-    """Tiles ranked by unobserved cell count (gap-filling)."""
-    total_obs  = obs_counts.sum(axis=(0, 3))           # (H, W)
+    """Gap-filling: tiles ranked by count of never-observed cells."""
+    total_obs  = obs_counts.sum(axis=(0, 3))
     unobserved = (total_obs == 0).astype(np.float32)
 
     scored: list[tuple[float, tuple[int, int]]] = []
@@ -152,8 +160,7 @@ def high_uncertainty_tiles(
 @dataclass
 class SamplingPlan:
     """
-    Ordered list of (seed_index, vx, vy) observations to execute.
-    Built once from round detail; consumed by pipeline.py.
+    Ordered (seed_index, vx, vy) list to execute, respecting budget cap.
     """
     items: list[tuple[int, int, int]] = field(default_factory=list)
 
@@ -163,6 +170,7 @@ class SamplingPlan:
         round_detail: dict,
         obs_counts: np.ndarray,   # (N_SEEDS, H, W, N_CLASS)
         budget: BudgetTracker,
+        reserve: int = 10,        # keep this many queries back
     ) -> "SamplingPlan":
         W    = round_detail["map_width"]
         H    = round_detail["map_height"]
@@ -171,42 +179,39 @@ class SamplingPlan:
 
         initial_grids = [np.array(s["grid"], dtype=np.int32) for s in init]
         items: list[tuple[int, int, int]] = []
-        capacity = budget.remaining  # plan up to remaining budget
+        capacity = max(0, budget.remaining - reserve)  # respect reserve
 
-        def _add(seed_idx: int, tiles: list[tuple[int, int]]) -> None:
+        def _add(seed_idx: int, tiles: list[tuple[int, int]]) -> bool:
+            """Append tiles until capacity is reached. Returns True if any added."""
+            added = False
             for vx, vy in tiles:
-                if len(items) < capacity:
-                    items.append((seed_idx, vx, vy))
+                if len(items) >= capacity:
+                    return added
+                items.append((seed_idx, vx, vy))
+                added = True
+            return added
 
-        # ── Phase 1: Full map baseline on seed 0 (9 queries for 40×40) ──────
-        # Gives 1 observation per cell → primes the transition matrix
+        # Phase 1: Full map coverage — seed 0 (9 queries for 40×40)
         _add(0, full_coverage_tiles(W, H))
 
-        # ── Phase 2: Dynamic-focus cycling across all seeds ──────────────────
-        # Remaining budget after phase 1: focus every query on dynamic zones.
-        # We cycle seeds 0→4 so cross-seed pooling benefits all seeds equally.
-        #
-        # Compute the top dynamic tiles for each seed's initial grid.
-        # (In practice these are nearly identical since terrain grid is shared.)
-        remaining_after_phase1 = capacity - len(items)
-        if remaining_after_phase1 <= 0:
-            return cls(items=items)
+        # Phase 2: Full map coverage — seed 1 (cross-seed: same hidden params)
+        if N > 1:
+            _add(1, full_coverage_tiles(W, H))
 
-        # Use seed 0's initial grid to rank dynamic tiles (shared terrain)
-        top_dynamic = dynamic_focus_tiles(
-            initial_grids[0], W, H, n_tiles=remaining_after_phase1 * 2
-        )
+        # Phase 3–5: Settlement-centred viewports for seeds 2–4 (≤3 each)
+        for seed_idx in range(2, min(5, N)):
+            settlements = init[seed_idx].get("settlements", [])
+            _add(seed_idx, settlement_tiles(settlements, W, H, max_tiles=3))
 
-        # Cycle through seeds to distribute observations
-        seed_cycle_idx = 0
-        for tile in top_dynamic:
-            if len(items) >= capacity:
-                break
-            seed_idx = seed_cycle_idx % N
-            items.append((seed_idx, tile[0], tile[1]))
-            seed_cycle_idx += 1
+        # Phase 6: Dynamic re-observation — repeat high-entropy zones on seed 0
+        # Getting 2nd/3rd obs on dynamic cells reduces posterior variance
+        _add(0, dynamic_focus_tiles(initial_grids[0], W, H, n_tiles=10))
 
-        # ── Phase 3: Gap-fill if there's budget left ─────────────────────────
+        # Phase 7 (optional): If budget still available, focus dynamic zones on seed 1
+        if len(items) < capacity and N > 1:
+            _add(1, dynamic_focus_tiles(initial_grids[1], W, H, n_tiles=5))
+
+        # Phase 8 (optional): Gap-fill unobserved cells
         if len(items) < capacity:
             _add(0, high_uncertainty_tiles(obs_counts, W, H, n_tiles=capacity - len(items)))
 

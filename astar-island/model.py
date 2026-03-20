@@ -215,17 +215,22 @@ def build_prediction(
     initial_grid: np.ndarray = None,   # (H, W) terrain codes (for static override + trans)
     trans_matrix: np.ndarray = None,   # (N_TIDX, N_CLASS) learned from observations
     *,
-    prior_strength: float = 2.0,       # Dirichlet pseudo-count weight for domain prior
-    trans_strength: float = 1.0,       # pseudo-count weight for transition matrix
+    prior_strength: float = 10.0,      # CRITICAL: domain prior worth ~10 observations.
+                                        # With prior_strength=2, just 2 noisy obs override
+                                        # a good prior → catastrophic score loss.
+                                        # At 10: need 10+ pooled obs to trust empirical.
+    trans_strength: float = 3.0,       # transition matrix pseudo-count weight
     floor: float = 0.01,
 ) -> np.ndarray:
     """
     Bayesian posterior: alpha = prior×k + trans×t + pooled_obs (all seeds equally).
 
-    Key change vs v2:
-    - NO gaussian smoothing (was hurting crisp predictions)
+    Design principles (v3):
+    - NO gaussian smoothing (destroys crisp terrain boundaries)
     - Cross-seed weight = 1.0 (same hidden params → equally informative)
-    - Static cells (ocean/mountain) always get hard prior regardless of obs
+    - Static cells (ocean/mountain): hard prior, observations ignored
+    - prior_strength=10: prior dominates until ~10 pooled observations,
+      protecting against noisy single-sample empirical estimates
     """
     H, W = prior.shape[:2]
 
