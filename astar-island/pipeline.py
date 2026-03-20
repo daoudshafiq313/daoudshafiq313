@@ -14,8 +14,6 @@ import numpy as np
 from pathlib import Path
 
 from client import (
-    session,
-    BASE,
     get_active_round,
     get_round_detail,
     get_budget,
@@ -23,18 +21,19 @@ from client import (
     submit,
 )
 from model import (
-    TERRAIN_TO_CLASS,
     N_CLASS,
     build_prior,
+    build_transition_matrix,
     accumulate_obs,
     build_prediction,
 )
-from strategy import BudgetTracker, full_coverage_tiles, settlement_tiles, SamplingPlan
+from strategy import BudgetTracker, SamplingPlan
 
 DATA_DIR = Path(__file__).parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 
 def _save_json(obj, path: Path) -> None:
@@ -57,37 +56,45 @@ def _save_obs_counts(obs_counts: np.ndarray, round_id: str) -> None:
     np.save(str(path), obs_counts)
 
 
-# ── Main pipeline ────────────────────────────────────────────────────────────
+def _obs_summary(obs_counts: np.ndarray) -> str:
+    total = obs_counts.sum(axis=(0, 3))   # (H, W) total obs per cell
+    n_cells = total.shape[0] * total.shape[1]
+    covered = (total > 0).sum()
+    multi   = (total >= 3).sum()
+    return f"{covered}/{n_cells} cells covered, {multi} cells ≥3 obs (variance-rich)"
+
+
+# ── Main pipeline ─────────────────────────────────────────────────────────────
 
 
 def run_round() -> None:
-    print("=== Astar Island Pipeline ===\n")
+    print("=== Astar Island Pipeline (v2 — ML enhanced) ===\n")
 
     # 1. Load active round
-    active = get_active_round()
+    active   = get_active_round()
     round_id = active["id"]
     print(f"Active round: {round_id}")
 
     detail = get_round_detail(round_id)
     _save_json(detail, DATA_DIR / f"round_{round_id}_detail.json")
 
-    W   = detail["map_width"]
-    H   = detail["map_height"]
-    N   = detail["seeds_count"]
+    W    = detail["map_width"]
+    H    = detail["map_height"]
+    N    = detail["seeds_count"]
     init = detail["initial_states"]
     print(f"Map: {W}×{H}, seeds: {N}")
 
-    # 2. Initial state (free — full map for all seeds)
-    initial_grids = [np.array(s["grid"], dtype=np.int32) for s in init]
+    # 2. Initial grids and settlements (free, full map, all seeds)
+    initial_grids   = [np.array(s["grid"], dtype=np.int32) for s in init]
     all_settlements = [s.get("settlements", []) for s in init]
 
-    # 3. Build priors
-    print("\nBuilding domain priors...")
+    # 3. Build domain priors
+    print("\nBuilding domain priors (coastal + sigmoid features)...")
     priors = [
         build_prior(initial_grids[i], all_settlements[i]) for i in range(N)
     ]
 
-    # 4. Load or init observation counts
+    # 4. Load or initialise observation counts
     obs_counts = _load_obs_counts(round_id, N, H, W)
 
     # 5. Query budget
@@ -96,7 +103,7 @@ def run_round() -> None:
         queries_max=budget_info.get("queries_max", 50),
         queries_used=budget_info.get("queries_used", 0),
     )
-    print(f"Budget: {budget.queries_used}/{budget.queries_max} used")
+    print(f"Budget: {budget.queries_used}/{budget.queries_max} used ({budget.remaining} remaining)")
 
     # 6. Build sampling plan
     plan = SamplingPlan.build(detail, obs_counts, budget)
@@ -108,8 +115,8 @@ def run_round() -> None:
             print("Budget exhausted — stopping early.")
             break
         print(
-            f"  [{i+1}/{len(plan.items)}] seed={seed_idx} vp=({vx},{vy}) "
-            f"[{budget.remaining} remaining]",
+            f"  [{i+1}/{len(plan.items)}] seed={seed_idx} vp=({vx},{vy})"
+            f" [{budget.remaining} remaining]",
             end=" ",
         )
         try:
@@ -122,25 +129,49 @@ def run_round() -> None:
             print(f"ERROR: {exc}")
             break
 
-    # 8. Build and submit predictions for all seeds
+    print(f"\nObs summary: {_obs_summary(obs_counts)}")
+
+    # 8. Build transition matrix from pooled observations across all seeds
+    print("\nBuilding transition matrix from pooled observations...")
+    trans_matrix = build_transition_matrix(obs_counts, initial_grids)
+    # Log learned transitions for key terrain types
+    from model import _KNOWN_CODES, _CODE_TO_TIDX
+    label = {0: "Empty", 1: "Settl", 2: "Port", 3: "Ruin", 4: "Forest", 5: "Mount", 10: "Ocean", 11: "Plains"}
+    print("  Learned P(final | initial_code):")
+    for code in [1, 2, 3, 4, 11]:
+        tidx = _CODE_TO_TIDX.get(code)
+        if tidx is not None:
+            row = trans_matrix[tidx]
+            dominant = row.argmax()
+            print(f"    {label.get(code, code):7s}: {row.round(3).tolist()} → argmax={dominant}")
+
+    # 9. Build and submit predictions for all seeds
     print("\nBuilding predictions and submitting...")
     for seed_idx in range(N):
-        # Use shared obs_counts across seeds (shared hidden params)
-        pred = build_prediction(obs_counts, priors[seed_idx], seed_idx)
+        pred = build_prediction(
+            obs_counts,
+            priors[seed_idx],
+            seed_idx,
+            initial_grid=initial_grids[seed_idx],
+            trans_matrix=trans_matrix,
+        )
 
-        # Save locally
         pred_path = DATA_DIR / f"predictions_seed{seed_idx}.npy"
         np.save(str(pred_path), pred)
 
-        # Validate shape and sums
         assert pred.shape == (H, W, N_CLASS), f"Wrong shape: {pred.shape}"
-        sums = pred.sum(axis=-1)
-        assert np.allclose(sums, 1.0, atol=0.01), "Probability sums off"
+        assert np.allclose(pred.sum(axis=-1), 1.0, atol=0.01), "Probability sums off"
         assert pred.min() >= 0.0, "Negative probability"
 
-        print(f"  seed {seed_idx}: min={pred.min():.4f} max={pred.max():.4f}", end=" ")
+        argmax = pred.argmax(axis=-1)
+        confidence = pred.max(axis=-1).mean()
+        print(
+            f"  seed {seed_idx}: min={pred.min():.4f} max={pred.max():.4f} "
+            f"avg_conf={confidence:.3f}",
+            end=" ",
+        )
         resp = submit(round_id, seed_idx, pred)
-        print(f"→ submitted")
+        print(f"→ submitted: {resp}")
 
     print("\nDone! Check leaderboard at https://app.ainm.no")
 
