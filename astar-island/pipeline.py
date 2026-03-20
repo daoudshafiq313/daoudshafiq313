@@ -22,6 +22,10 @@ from client import (
 )
 from model import (
     N_CLASS,
+    STATIC_TERRAIN,
+    TERRAIN_TO_CLASS,
+    _KNOWN_CODES,
+    _CODE_TO_TIDX,
     build_prior,
     build_transition_matrix,
     accumulate_obs,
@@ -56,21 +60,41 @@ def _save_obs_counts(obs_counts: np.ndarray, round_id: str) -> None:
     np.save(str(path), obs_counts)
 
 
-def _obs_summary(obs_counts: np.ndarray) -> str:
-    total = obs_counts.sum(axis=(0, 3))   # (H, W) total obs per cell
-    n_cells = total.shape[0] * total.shape[1]
-    covered = (total > 0).sum()
-    multi   = (total >= 3).sum()
-    return f"{covered}/{n_cells} cells covered, {multi} cells ≥3 obs (variance-rich)"
+def _obs_summary(obs_counts: np.ndarray, initial_grids: list) -> str:
+    """Report obs coverage for static vs dynamic cells."""
+    pooled  = obs_counts.sum(axis=0)          # (H, W, N_CLASS)
+    n_total = pooled.sum(axis=-1)             # (H, W)
+
+    grid0 = initial_grids[0]
+    H, W  = grid0.shape
+    n_cells = H * W
+
+    dyn_mask  = np.isin(grid0, [1, 2, 3])
+    stat_mask = np.isin(grid0, [10, 5])
+    other_mask = ~dyn_mask & ~stat_mask
+
+    def _stats(mask):
+        if not mask.any():
+            return "0 cells"
+        counts = n_total[mask]
+        covered = (counts > 0).sum()
+        median  = float(np.median(counts))
+        return f"{covered}/{mask.sum()} covered, median {median:.0f} obs"
+
+    return (
+        f"Dynamic (1/2/3): {_stats(dyn_mask)}  |  "
+        f"Stable terrain:  {_stats(other_mask)}  |  "
+        f"Static (ocean/mountain): {_stats(stat_mask)}"
+    )
 
 
 # ── Main pipeline ─────────────────────────────────────────────────────────────
 
 
 def run_round() -> None:
-    print("=== Astar Island Pipeline (v2 — ML enhanced) ===\n")
+    print("=== Astar Island Pipeline (v3 — dynamic-focus) ===\n")
 
-    # 1. Load active round
+    # 1. Active round
     active   = get_active_round()
     round_id = active["id"]
     print(f"Active round: {round_id}")
@@ -84,30 +108,43 @@ def run_round() -> None:
     init = detail["initial_states"]
     print(f"Map: {W}×{H}, seeds: {N}")
 
-    # 2. Initial grids and settlements (free, full map, all seeds)
+    # 2. Initial grids and settlements (FREE — full map)
     initial_grids   = [np.array(s["grid"], dtype=np.int32) for s in init]
     all_settlements = [s.get("settlements", []) for s in init]
 
+    # Count terrain types for info
+    g0 = initial_grids[0]
+    n_dyn  = int(np.isin(g0, [1, 2, 3]).sum())
+    n_stat = int(np.isin(g0, [10, 5]).sum())
+    n_other = H * W - n_dyn - n_stat
+    print(f"Initial terrain: {n_dyn} dynamic (1/2/3), {n_other} stable, {n_stat} static (ocean/mountain)")
+
     # 3. Build domain priors
-    print("\nBuilding domain priors (coastal + sigmoid features)...")
+    print("\nBuilding domain priors...")
     priors = [
         build_prior(initial_grids[i], all_settlements[i]) for i in range(N)
     ]
 
-    # 4. Load or initialise observation counts
+    # 4. Load / init observation counts
     obs_counts = _load_obs_counts(round_id, N, H, W)
 
-    # 5. Query budget
+    # 5. Budget
     budget_info = get_budget()
     budget = BudgetTracker(
         queries_max=budget_info.get("queries_max", 50),
         queries_used=budget_info.get("queries_used", 0),
     )
-    print(f"Budget: {budget.queries_used}/{budget.queries_max} used ({budget.remaining} remaining)")
+    print(f"Budget: {budget.queries_used}/{budget.queries_max} ({budget.remaining} remaining)")
 
-    # 6. Build sampling plan
+    # 6. Sampling plan
     plan = SamplingPlan.build(detail, obs_counts, budget)
-    print(f"Sampling plan: {len(plan.items)} queries scheduled\n")
+    print(f"Sampling plan: {len(plan.items)} queries\n")
+
+    # Print phase breakdown
+    seed_counts = {}
+    for seed_idx, vx, vy in plan.items:
+        seed_counts[seed_idx] = seed_counts.get(seed_idx, 0) + 1
+    print(f"  Queries per seed: {seed_counts}")
 
     # 7. Execute observations
     for i, (seed_idx, vx, vy) in enumerate(plan.items):
@@ -115,37 +152,39 @@ def run_round() -> None:
             print("Budget exhausted — stopping early.")
             break
         print(
-            f"  [{i+1}/{len(plan.items)}] seed={seed_idx} vp=({vx},{vy})"
-            f" [{budget.remaining} remaining]",
+            f"  [{i+1:2d}/{len(plan.items)}] seed={seed_idx} vp=({vx:2d},{vy:2d})"
+            f" [{budget.remaining} left]",
             end=" ",
         )
         try:
             result = simulate(round_id, seed_idx, vx, vy)
             budget.update(result)
             accumulate_obs(obs_counts, seed_idx, result)
-            print(f"→ queries_used={result['queries_used']}")
+            print(f"→ q={result['queries_used']}")
             _save_obs_counts(obs_counts, round_id)
         except Exception as exc:
             print(f"ERROR: {exc}")
             break
 
-    print(f"\nObs summary: {_obs_summary(obs_counts)}")
+    print(f"\n{_obs_summary(obs_counts, initial_grids)}")
 
-    # 8. Build transition matrix from pooled observations across all seeds
-    print("\nBuilding transition matrix from pooled observations...")
+    # 8. Transition matrix from ALL pooled observations
+    print("\nBuilding transition matrix...")
     trans_matrix = build_transition_matrix(obs_counts, initial_grids)
-    # Log learned transitions for key terrain types
-    from model import _KNOWN_CODES, _CODE_TO_TIDX
-    label = {0: "Empty", 1: "Settl", 2: "Port", 3: "Ruin", 4: "Forest", 5: "Mount", 10: "Ocean", 11: "Plains"}
-    print("  Learned P(final | initial_code):")
-    for code in [1, 2, 3, 4, 11]:
+
+    label = {
+        0: "Empty", 1: "Settl", 2: "Port", 3: "Ruin",
+        4: "Forest", 5: "Mount", 10: "Ocean", 11: "Plains"
+    }
+    print("  P(final_class | initial_code) — dynamic terrain:")
+    for code in [1, 2, 3]:
         tidx = _CODE_TO_TIDX.get(code)
         if tidx is not None:
             row = trans_matrix[tidx]
-            dominant = row.argmax()
-            print(f"    {label.get(code, code):7s}: {row.round(3).tolist()} → argmax={dominant}")
+            top2 = row.argsort()[-2:][::-1]
+            print(f"    {label[code]:7s}: {row.round(3).tolist()}  top2={top2.tolist()}")
 
-    # 9. Build and submit predictions for all seeds
+    # 9. Build + submit predictions for all seeds
     print("\nBuilding predictions and submitting...")
     for seed_idx in range(N):
         pred = build_prediction(
@@ -156,24 +195,27 @@ def run_round() -> None:
             trans_matrix=trans_matrix,
         )
 
-        pred_path = DATA_DIR / f"predictions_seed{seed_idx}.npy"
-        np.save(str(pred_path), pred)
-
+        # Validate
         assert pred.shape == (H, W, N_CLASS), f"Wrong shape: {pred.shape}"
         assert np.allclose(pred.sum(axis=-1), 1.0, atol=0.01), "Probability sums off"
         assert pred.min() >= 0.0, "Negative probability"
 
-        argmax = pred.argmax(axis=-1)
-        confidence = pred.max(axis=-1).mean()
+        # Save locally
+        np.save(str(DATA_DIR / f"predictions_seed{seed_idx}.npy"), pred)
+
+        # Stats
+        dyn_pred = pred[np.isin(initial_grids[seed_idx], [1, 2, 3])]
+        dyn_conf = float(dyn_pred.max(axis=-1).mean()) if len(dyn_pred) > 0 else 0.0
+
         print(
-            f"  seed {seed_idx}: min={pred.min():.4f} max={pred.max():.4f} "
-            f"avg_conf={confidence:.3f}",
+            f"  seed {seed_idx}: min={pred.min():.4f} avg_conf={pred.max(axis=-1).mean():.3f}"
+            f" dyn_conf={dyn_conf:.3f}",
             end=" ",
         )
         resp = submit(round_id, seed_idx, pred)
-        print(f"→ submitted: {resp}")
+        print(f"→ {resp}")
 
-    print("\nDone! Check leaderboard at https://app.ainm.no")
+    print("\nDone! Check scores at https://app.ainm.no")
 
 
 if __name__ == "__main__":

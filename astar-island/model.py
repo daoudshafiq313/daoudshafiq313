@@ -1,14 +1,25 @@
 """
 model.py — Prior builder, transition matrix, and Bayesian prediction model.
 
-ML pipeline:
-    1. build_prior()             — domain-knowledge prior with coastal + sigmoid features
-    2. build_transition_matrix() — learns P(final|initial_code) from pooled observations
-    3. build_prediction()        — Dirichlet posterior: prior + trans_matrix + cross-seed obs
+Key design decisions (v3 — fixes for 7.3 → target 50+):
+
+1.  NO gaussian smoothing — it destroys crisp static-cell predictions by bleeding
+    Forest/Settlement probabilities across terrain boundaries.
+
+2.  Cross-seed weight = 1.0 — all seeds share hidden parameters AND the same initial
+    terrain grid, so observations from any seed are equally informative.
+
+3.  Dirichlet posterior: alpha = prior × prior_strength
+                                + trans_matrix × trans_strength
+                                + pooled_obs (all seeds summed)
+    This lets empirical data dominate after ~5 observations per cell.
+
+4.  Static cells (ocean code 10, mountain code 5) always get hard-coded near-certain
+    priors regardless of observations — they NEVER change.
 """
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, distance_transform_edt, uniform_filter
+from scipy.ndimage import distance_transform_edt, uniform_filter
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -19,19 +30,15 @@ STATIC_TERRAIN   = {10, 5}     # Ocean, Mountain — never change
 STABLE_TERRAIN   = {11, 0, 4}  # Plains, Empty, Forest — rarely change
 DYNAMIC_TERRAIN  = {1, 2, 3}   # Settlement, Port, Ruin — always interesting
 
-# Terrain codes we track in the transition matrix (Laplace-smoothed Bayesian table)
-_KNOWN_CODES = [0, 1, 2, 3, 4, 5, 10, 11]
+_KNOWN_CODES  = [0, 1, 2, 3, 4, 5, 10, 11]
 _CODE_TO_TIDX = {c: i for i, c in enumerate(_KNOWN_CODES)}
-N_TIDX = len(_KNOWN_CODES)
+N_TIDX        = len(_KNOWN_CODES)
 
-# ── Spatial feature maps ──────────────────────────────────────────────────────
+# ── Spatial feature helpers ───────────────────────────────────────────────────
 
 
 def _settlement_distance_map(H: int, W: int, settlements: list) -> np.ndarray:
-    """
-    Chebyshev distance to nearest alive settlement. (H, W) float32.
-    Returns all-inf if no alive settlements.
-    """
+    """Chebyshev distance to nearest alive settlement. Returns inf where no settlement."""
     dist = np.full((H, W), np.inf, dtype=np.float32)
     for s in settlements:
         if not s.get("alive", True):
@@ -39,31 +46,21 @@ def _settlement_distance_map(H: int, W: int, settlements: list) -> np.ndarray:
         sx, sy = s["x"], s["y"]
         ys = np.arange(H)
         xs = np.arange(W)
-        d = np.maximum(np.abs(ys[:, None] - sy), np.abs(xs[None, :] - sx))
+        d  = np.maximum(np.abs(ys[:, None] - sy), np.abs(xs[None, :] - sx))
         dist = np.minimum(dist, d)
     return dist
 
 
 def _ocean_distance_map(initial_grid: np.ndarray) -> np.ndarray:
-    """Euclidean distance from each cell to nearest ocean tile (code 10). (H, W) float32."""
+    """Euclidean distance to nearest ocean cell (code 10)."""
     is_ocean = (initial_grid == 10)
     if not is_ocean.any():
         return np.full(initial_grid.shape, 999.0, dtype=np.float32)
     return distance_transform_edt(~is_ocean).astype(np.float32)
 
 
-def _local_density(grid: np.ndarray, codes: set, radius: int = 4) -> np.ndarray:
-    """
-    (H, W) count of cells matching `codes` within a square neighbourhood of `radius`.
-    Uses uniform_filter for speed (O(H*W) regardless of radius).
-    """
-    mask = np.isin(grid, list(codes)).astype(np.float32)
-    size = 2 * radius + 1
-    return uniform_filter(mask, size=size) * size * size
-
-
 def _sigmoid(x: np.ndarray, x0: float, k: float = 1.0) -> np.ndarray:
-    """Logistic function: ~1 near x0, ~0 far away."""
+    """Logistic: ~1.0 when x << x0, ~0.0 when x >> x0."""
     return 1.0 / (1.0 + np.exp(k * (x - x0)))
 
 
@@ -72,15 +69,15 @@ def _sigmoid(x: np.ndarray, x0: float, k: float = 1.0) -> np.ndarray:
 
 def build_prior(
     initial_grid: np.ndarray,  # (H, W) int terrain codes
-    settlements: list,         # from detail["initial_states"][seed]["settlements"]
+    settlements: list,         # from initial_states[seed]["settlements"]
 ) -> np.ndarray:
     """
-    Domain-knowledge prior: (H, W, N_CLASS) float32, each cell sums to 1.
+    Domain-knowledge prior: (H, W, N_CLASS) float32, each row sums to 1.
 
-    Improvements over v1:
-    * Continuous sigmoid distance decay instead of hard thresholds.
-    * Coastal proximity boosts port probability for nearby terrain.
-    * Local settlement density modulates colonisation probability.
+    Uses:
+    * Terrain type (primary signal)
+    * Sigmoid distance decay to nearest alive settlement
+    * Coastal proximity (distance to ocean) for port probability
     """
     H, W = initial_grid.shape
     prior = np.zeros((H, W, N_CLASS), dtype=np.float32)
@@ -88,40 +85,35 @@ def build_prior(
     dist_sett  = _settlement_distance_map(H, W, settlements)
     dist_ocean = _ocean_distance_map(initial_grid)
 
-    # w_near ∈ [0,1]: ~1 when dist_sett < 3, ~0 when dist_sett > 8
-    w_near    = _sigmoid(dist_sett,  x0=5.0, k=0.7)
-    # w_coastal ∈ [0,1]: ~1 when dist_ocean < 2, ~0 when dist_ocean > 5
-    w_coastal = _sigmoid(dist_ocean, x0=3.0, k=1.0)
+    # w_near  ∈ [0,1]: 1.0 very close to settlement, 0.0 far away
+    # w_coast ∈ [0,1]: 1.0 right on coast, 0.0 far from ocean
+    w_near  = _sigmoid(dist_sett,  x0=5.0, k=0.7)
+    w_coast = _sigmoid(dist_ocean, x0=3.0, k=1.0)
 
     for y in range(H):
         for x in range(W):
             code = int(initial_grid[y, x])
             p    = np.zeros(N_CLASS, dtype=np.float32)
             wn   = float(w_near[y, x])
-            wc   = float(w_coastal[y, x])
+            wc   = float(w_coast[y, x])
 
-            if code == 10:  # Ocean — static
-                p[0] = 0.96
-                p[1] = p[2] = p[3] = p[4] = p[5] = 0.008
+            if code == 10:  # Ocean — STATIC
+                p[0] = 0.990
+                p[1] = p[2] = p[3] = p[4] = p[5] = 0.002
 
-            elif code == 5:  # Mountain — static
-                p[5] = 0.96
-                p[0] = p[1] = p[2] = p[3] = p[4] = 0.008
+            elif code == 5:  # Mountain — STATIC
+                p[5] = 0.990
+                p[0] = p[1] = p[2] = p[3] = p[4] = 0.002
 
             elif code in (11, 0):  # Plains / Empty
-                # Far from settlement → mostly stays empty/forest
-                # Near settlement → likely colonised
-                # Near coast + near settlement → port likely
                 p[0] = 0.85 - 0.45 * wn
                 p[1] = 0.05 + 0.22 * wn * (1.0 - 0.5 * wc)  # inland settlement
                 p[2] = 0.02 + 0.20 * wn * wc                  # coastal → port
                 p[3] = 0.02 + 0.05 * wn                       # raided → ruin
-                p[4] = 0.04 + 0.02 * (1.0 - wn)               # forest reclaim far away
+                p[4] = 0.04 + 0.02 * (1.0 - wn)               # forest reclaim
                 p[5] = 0.02
 
             elif code == 4:  # Forest
-                # Near settlement: can be cleared for farming/expansion
-                # Far: mostly stable; old ruins near forest → forest takes over
                 p[4] = 0.85 - 0.30 * wn
                 p[0] = 0.05 + 0.10 * (1.0 - wn)
                 p[1] = 0.03 + 0.12 * wn * (1.0 - 0.5 * wc)
@@ -130,7 +122,6 @@ def build_prior(
                 p[5] = 0.02
 
             elif code == 1:  # Settlement
-                # ~55% survival, ~12-15% port (if coastal), ~20% collapse
                 port_bonus = wc * 0.18
                 p[1] = 0.60 - port_bonus
                 p[2] = 0.10 + port_bonus
@@ -140,7 +131,6 @@ def build_prior(
                 p[5] = 0.02
 
             elif code == 2:  # Port
-                # ~50% keeps port, ~20% loses port but survives, ~18% collapses
                 p[2] = 0.52
                 p[1] = 0.20
                 p[3] = 0.18
@@ -149,11 +139,10 @@ def build_prior(
                 p[5] = 0.01
 
             elif code == 3:  # Ruin
-                # Near settlement: likely rebuilt; far: forest takes over
                 p[1] = 0.05 + 0.22 * wn * (1.0 - 0.4 * wc)
                 p[2] = 0.02 + 0.10 * wn * wc
                 p[3] = 0.35 - 0.08 * wn
-                p[4] = 0.30 - 0.08 * wn + 0.10 * (1.0 - wn)
+                p[4] = 0.35 - 0.08 * wn + 0.10 * (1.0 - wn)
                 p[0] = 0.14 + 0.02 * (1.0 - wn)
                 p[5] = 0.02
 
@@ -166,20 +155,19 @@ def build_prior(
     return prior
 
 
-# ── Transition matrix (learned from observations) ─────────────────────────────
+# ── Transition matrix ─────────────────────────────────────────────────────────
 
 
 def build_transition_matrix(
-    obs_counts: np.ndarray,   # (N_SEEDS, H, W, N_CLASS)
-    initial_grids: list,      # list of (H, W) int arrays, one per seed
+    obs_counts: np.ndarray,  # (N_SEEDS, H, W, N_CLASS)
+    initial_grids: list,     # list of (H, W) int arrays
 ) -> np.ndarray:
     """
-    Estimate P(final_class | initial_terrain_code) via Bayesian posterior.
+    Learn P(final_class | initial_terrain_code) from pooled observations.
 
-    Uses Laplace (add-0.5) smoothing.  Returns (N_TIDX, N_CLASS) float32.
-    Call after all observations are done.
+    Uses Laplace smoothing (0.5 pseudo-counts per class).
+    Returns (N_TIDX, N_CLASS) float32 normalised.
     """
-    # Pseudo-count prior (Laplace smoothing with 0.5)
     trans = np.full((N_TIDX, N_CLASS), 0.5, dtype=np.float64)
 
     for seed_idx, grid in enumerate(initial_grids):
@@ -221,63 +209,60 @@ def accumulate_obs(
 
 
 def build_prediction(
-    obs_counts: np.ndarray,        # (N_SEEDS, H, W, N_CLASS)
-    prior: np.ndarray,             # (H, W, N_CLASS) for this seed
+    obs_counts: np.ndarray,            # (N_SEEDS, H, W, N_CLASS)
+    prior: np.ndarray,                 # (H, W, N_CLASS) for this seed
     seed_idx: int,
-    initial_grid: np.ndarray = None,  # (H, W) for transition matrix lookup
-    trans_matrix: np.ndarray = None,  # (N_TIDX, N_CLASS) or None
+    initial_grid: np.ndarray = None,   # (H, W) terrain codes (for static override + trans)
+    trans_matrix: np.ndarray = None,   # (N_TIDX, N_CLASS) learned from observations
     *,
-    prior_strength: float = 3.0,      # Dirichlet prior pseudo-count weight
-    trans_strength: float = 2.0,      # pseudo-count weight of transition matrix signal
-    cross_seed_weight: float = 0.4,   # downweight for pooled cross-seed observations
-    smooth_sigma: float = 1.2,
+    prior_strength: float = 2.0,       # Dirichlet pseudo-count weight for domain prior
+    trans_strength: float = 1.0,       # pseudo-count weight for transition matrix
     floor: float = 0.01,
 ) -> np.ndarray:
     """
-    Bayesian posterior prediction combining four information sources:
+    Bayesian posterior: alpha = prior×k + trans×t + pooled_obs (all seeds equally).
 
-    1. Domain prior           — build_prior() → Dirichlet alpha (prior_strength)
-    2. Transition matrix      — P(final|initial_code), learned from ALL observations
-    3. Own-seed observations  — direct simulate() calls for this seed (full weight)
-    4. Cross-seed observations — same map, different stochastic run (downweighted)
-
-    Returns (H, W, N_CLASS) float32, each cell sums to 1, min >= floor.
+    Key change vs v2:
+    - NO gaussian smoothing (was hurting crisp predictions)
+    - Cross-seed weight = 1.0 (same hidden params → equally informative)
+    - Static cells (ocean/mountain) always get hard prior regardless of obs
     """
     H, W = prior.shape[:2]
 
-    own_counts   = obs_counts[seed_idx]                       # (H, W, N_CLASS)
-    other_counts = obs_counts.sum(axis=0) - own_counts        # (H, W, N_CLASS)
+    # Pool ALL seeds equally — same hidden params → equally informative
+    pooled = obs_counts.sum(axis=0)  # (H, W, N_CLASS)
 
     pred = np.empty((H, W, N_CLASS), dtype=np.float32)
 
     for y in range(H):
         for x in range(W):
-            # 1. Prior as Dirichlet alpha
+            # Static cells: ocean and mountain NEVER change — hard prior, ignore obs
+            if initial_grid is not None:
+                code = int(initial_grid[y, x])
+                if code == 10:   # Ocean
+                    pred[y, x] = prior[y, x]
+                    continue
+                elif code == 5:  # Mountain
+                    pred[y, x] = prior[y, x]
+                    continue
+
+            # 1. Prior pseudo-counts
             alpha = prior[y, x] * prior_strength
 
-            # 2. Transition matrix signal (data-driven prior)
+            # 2. Transition matrix signal (data-driven correction to prior)
             if trans_matrix is not None and initial_grid is not None:
                 tidx = _CODE_TO_TIDX.get(int(initial_grid[y, x]))
                 if tidx is not None:
                     alpha = alpha + trans_matrix[tidx] * trans_strength
 
-            # 3. Direct observations for this seed
-            n_own = own_counts[y, x].sum()
-            if n_own > 0:
-                alpha = alpha + own_counts[y, x]
-
-            # 4. Pooled cross-seed observations (downweighted)
-            n_other = other_counts[y, x].sum()
-            if n_other > 0:
-                alpha = alpha + other_counts[y, x] * cross_seed_weight
+            # 3. Pooled observations (all seeds, equal weight)
+            n_pool = pooled[y, x].sum()
+            if n_pool > 0:
+                alpha = alpha + pooled[y, x]
 
             pred[y, x] = alpha / alpha.sum()
 
-    # Spatial smoothing — propagates signal to unobserved neighbours
-    for c in range(N_CLASS):
-        pred[:, :, c] = gaussian_filter(pred[:, :, c], sigma=smooth_sigma)
-
-    # Floor + renorm (CRITICAL — never 0.0)
+    # Floor + renorm (CRITICAL — never assign 0.0)
     pred = np.maximum(pred, floor)
     pred = pred / pred.sum(axis=-1, keepdims=True)
 
