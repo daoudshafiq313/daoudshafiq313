@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "nmiai": {
+      "type": "http",
+      "url": "https://mcp-docs.ainm.no/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AINM_TOKEN}"
+      }
+    }
+  }
+}
